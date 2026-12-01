@@ -161,6 +161,12 @@ def check_smc(p):
     return q
 
 
+def smc_proposal(smc):
+    """The proposal SMC draws from in this demo: the paper's, for its target (§5.2): the local mean with τ' = τ,
+    weights following the prefix, T' = 1 (its shaping function ψ, normalised)."""
+    return {"tau": smc["tau"], "wA": 0.5, "weights": "prefix", "Tprime": 1.0}
+
+
 def log_target(LA, LB, tau):
     """log f(p_A, p_B) for the target: the generalised mean with equal weights, of float64 log-probability
     tensors (elementwise). τ = 0: ½(log p_A + log p_B); ±∞: max and min."""
@@ -405,6 +411,7 @@ def ensemble_sample(tok, model, A, B, n, proposal=None, max_new_tokens=32, seed=
                     lw = torch.where(moved, lw + (lf_new - lf) - tokp["r"].where(moved, torch.zeros(Bn, dtype=torch.float64)), lw)
                     lf = torch.where(moved, lf_new, lf)
                     e = ess_of(lw)
+                    lw_before, done_before = lw.tolist(), list(done)         # the particle view: this step's state
                     rs = e < smc["threshold"] * Bn and not all(done)
                     anc = None
                     if rs:
@@ -419,7 +426,8 @@ def ensemble_sample(tok, model, A, B, n, proposal=None, max_new_tokens=32, seed=
                         pa, pb = reorder_cache(pa, dix), reorder_cache(pb, dix)
                         nxt = nxt[dix]
                     steps.append({"step": step, "ess": round(e, 3), "resampled": rs, "ancestors": anc,
-                                  "active": sum(not d for d in done)})
+                                  "active": sum(not d for d in done), "lw": [round(x, 3) for x in lw_before],
+                                  "done": "".join("1" if d else "0" for d in done_before)})
                 if all(done):
                     break
                 sa = sb = nxt[:, None]
@@ -434,7 +442,8 @@ def ensemble_sample(tok, model, A, B, n, proposal=None, max_new_tokens=32, seed=
                     "ids": seqs[b], "endKind": end[b] if end[b] in KINDS else None,
                     "text": _cut_line(text) if end[b] == "token" else text,
                     "logpA": acc["A"][b], "logpB": acc["B"][b], "logr": acc["r"][b], "loglocal": acc["local"][b],
-                    "nTokens": len(seqs[b]), **({"logw": lwl[b]} if smc is not None else {}),
+                    "nTokens": len(seqs[b]),
+                    **({"logw": lwl[b], "tokens": [tok.decode([t]) for t in seqs[b]]} if smc is not None else {}),
                     "end": {"any": "sentence", "upper": "sentence", "nodigit": "sentence", "line": "line",
                             "token": "line", "eos": "eos", "max": "max"}[end[b]],
                 })

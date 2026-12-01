@@ -425,7 +425,7 @@ def web():
         weights: "prefix" or "fixed"; 0.1 ≤ Tprime ≤ 2). Pages from before 27 Nov 2026 send t_prime instead of
         proposal: the product of A and B at the old temperature, (p_A p_B)^(1/t_prime) token by token, which is
         tau 0 at Tprime = t_prime / 2. Answer: the pool record of modal/ensemble_lib.py (schema 3)."""
-        from ensemble_lib import check_proposal, tau_json
+        from ensemble_lib import check_proposal, check_smc, smc_proposal, tau_json
         user = await visitor(req)
         body = await body_of(req)
         key, fmt = str(body.get("model", MODEL_KEY)), str(body.get("format", "text"))
@@ -461,6 +461,17 @@ def web():
             raise Fail(400, "bad_request", f"proposal: {e}")
         if not 0.1 <= prop["Tprime"] <= 2.0:
             raise Fail(400, "bad_request", "Allowed: 0.1 ≤ Tprime ≤ 2.")
+        # SMC (the paper's Algorithm 1): method "smc" with smc {tau, threshold?, resampling?}; it draws from the
+        # paper's proposal for its target (smc_proposal), so a "proposal" sent with it is ignored.
+        smc = None
+        if body.get("method", "is") == "smc":
+            try:
+                smc = check_smc(body.get("smc") or {})
+            except (TypeError, ValueError) as e:
+                raise Fail(400, "bad_request", f"smc: {e}")
+            prop = check_proposal(smc_proposal(smc))
+        elif body.get("method", "is") != "is":
+            raise Fail(400, "bad_request", 'method must be "is" or "smc".')
         day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
         rkey = f"runs:{day}:{user}"
         runs = await usage.get.aio(rkey, 0)
@@ -472,7 +483,7 @@ def web():
               f"{prop['weights']} T'={prop['Tprime']} max={max_new}")
         preset = {"id": "custom", "label": "", fmt: prompts}
         try:
-            return await ensemble_runner(key).ensemble_pool.remote.aio(preset, fmt, n, prop, max_new, seed)
+            return await ensemble_runner(key).ensemble_pool.remote.aio(preset, fmt, n, prop, max_new, seed, smc)
         except Exception as e:
             raise Fail(500, "server", f"{type(e).__name__}: {e}")
 
@@ -517,7 +528,8 @@ def smoke():
 @app.local_entrypoint()
 def ensemble_cache(only: str = "", models: str = "qwen3-14b,gpt2", formats: str = "text,chat", n: int = 200,
                    tau: str = "product", w_a: float = 0.5, weights: str = "prefix", tprime: float = 1.0,
-                   max_new_tokens: int = 32, seed: int = 0):
+                   max_new_tokens: int = 32, seed: int = 0, method: str = "is",
+                   smc_taus: str = "min,harmonic,product,sum,max", threshold: float = 0.5):
     """Pools for the ensemble demo: modal run modal/app.py::ensemble_cache [--only id,id] [--models ...]
     [--tau product --w-a 0.5 --weights prefix --tprime 1]
     Writes data/ensemble/<id>.<model>.<text|chat>.json for each preset in data/ensemble/presets.json, for every
@@ -527,8 +539,13 @@ def ensemble_cache(only: str = "", models: str = "qwen3-14b,gpt2", formats: str 
     import json
     import sys
     sys.path.insert(0, str(pathlib.Path(__file__).parent))
-    from ensemble_lib import check_proposal
+    from ensemble_lib import check_proposal, check_smc, smc_proposal
     prop = check_proposal({"tau": tau, "wA": w_a, "weights": weights, "Tprime": tprime})
+    # method "is": one pool per pair, model and format, <id>.<model>.<format>.json. Method "smc": one SMC run per
+    # named target in smc_taus, <id>.<model>.<format>.smc-<target>.json (the page loads them as the slider moves).
+    variants = [(None, prop, "")] if method == "is" else [
+        (s_, check_proposal(smc_proposal(s_)), f".smc-{t}") for t in smc_taus.split(",") if t
+        for s_ in [check_smc({"tau": t, "threshold": threshold})]]
     root = pathlib.Path(__file__).parent.parent
     presets = json.load(open(root / "data/ensemble/presets.json"))
     want = {x for x in only.split(",") if x}
@@ -537,17 +554,18 @@ def ensemble_cache(only: str = "", models: str = "qwen3-14b,gpt2", formats: str 
             continue
         for key in [m for m in models.split(",") if m]:
             for fmt in [f for f in formats.split(",") if f in ENSEMBLE_MODELS[key][1]]:
-                rec = ensemble_runner(key).ensemble_pool.remote(p, fmt, n, prop, max_new_tokens, seed)
-                rec["standIn"], rec["modelKey"] = False, key
-                path = root / "data/ensemble" / f"{p['id']}.{key}.{fmt}.json"
-                path.write_text(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
-                ends = {}
-                for s_ in rec["samples"]:
-                    ends[s_["end"]] = ends.get(s_["end"], 0) + 1
-                print(f"{p['id']}.{key}.{fmt}: {rec['N']} samples (ended by {ends}), "
-                      f"check {rec['checkMaxAbsErr']:.2e} nats, {rec['timing']}")
-                # A bug shows up as whole nats; fp16 on the GPU gives ~0.1 between incremental and one-pass scoring.
-                assert rec["checkMaxAbsErr"] < 0.5, "sampling sums disagree with teacher-forced scores"
+                for smc, prop_, suffix in variants:
+                    rec = ensemble_runner(key).ensemble_pool.remote(p, fmt, n, prop_, max_new_tokens, seed, smc)
+                    rec["standIn"], rec["modelKey"] = False, key
+                    path = root / "data/ensemble" / f"{p['id']}.{key}.{fmt}{suffix}.json"
+                    path.write_text(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+                    ends = {}
+                    for s_ in rec["samples"]:
+                        ends[s_["end"]] = ends.get(s_["end"], 0) + 1
+                    print(f"{p['id']}.{key}.{fmt}{suffix}: {rec['N']} samples (ended by {ends}), "
+                          f"check {rec['checkMaxAbsErr']:.2e} nats, {rec['timing']}")
+                    # A bug shows up as whole nats; fp16 on the GPU gives ~0.1 between incremental and one-pass scoring.
+                    assert rec["checkMaxAbsErr"] < 0.5, "sampling sums disagree with teacher-forced scores"
 
 
 @app.local_entrypoint()
