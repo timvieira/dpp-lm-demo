@@ -1,0 +1,29 @@
+name: Modal checks (by hand)
+
+# Small diagnostic runs on Modal's GPU, chosen from a fixed list (each is a local entrypoint of modal/app.py).
+# Costs a minute or two of GPU time from the Modal credit.
+on:
+  workflow_dispatch:
+    inputs:
+      check:
+        description: 'Which check'
+        type: choice
+        options: [newline_check, smoke]
+        default: newline_check
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install modal==1.6.3
+      - run: modal run "modal/app.py::${{ inputs.check }}" | tee check.log; echo '```' >> "$GITHUB_STEP_SUMMARY"; cat check.log >> "$GITHUB_STEP_SUMMARY"; echo '```' >> "$GITHUB_STEP_SUMMARY"

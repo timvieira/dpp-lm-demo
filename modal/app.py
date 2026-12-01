@@ -161,6 +161,31 @@ class Sampler:
             _charge(dt)
 
     @modal.method()
+    def next_token_check(self, prompts):
+        """Independent of ensemble_lib: for each prompt (plain text, no chat template), the model's probability that
+        the next token starts with a line break (after optional spaces or tabs) or is a special token, and the top
+        tokens, from plain next-token probabilities."""
+        import torch
+        specials = set(self.tok.all_special_ids) | {int(i) for i in self.tok.added_tokens_decoder}
+        V = len(self.tok)
+        brk = torch.zeros(self.model.get_output_embeddings().weight.shape[0], dtype=torch.bool)
+        for i in range(V):
+            t = self.tok.decode([i])
+            if i in specials or t.lstrip(" \t").startswith(("\n", "\r")):
+                brk[i] = True
+        out = {}
+        with torch.no_grad():
+            for p in prompts:
+                ids = torch.tensor([self.tok(p, add_special_tokens=False).input_ids], device="cuda")
+                lp = torch.log_softmax(self.model(input_ids=ids).logits[0, -1].float(), -1).cpu()
+                top = torch.topk(lp, 6)
+                tb = torch.topk(lp.masked_fill(~brk, float("-inf")), 4)
+                out[p] = {"logP_break_or_special": torch.logsumexp(lp.masked_fill(~brk, float("-inf")), -1).item(),
+                          "top": [(self.tok.decode([i]), round(v.exp().item(), 4)) for v, i in zip(top.values.tolist(), top.indices.tolist())],
+                          "top_breaks": [(self.tok.convert_ids_to_tokens(i), round(v.exp().item(), 5)) for v, i in zip(tb.values.tolist(), tb.indices.tolist())]}
+        return out
+
+    @modal.method()
     def embed(self, texts):
         t0 = time.time()
         try:
@@ -598,6 +623,30 @@ def smc_measure(pairs: str = "physicist_author", model: str = "qwen3-14b", fmt: 
                       f"resamples {r.get('resamples', '-')}  {rec['timing']}", flush=True)
     (root / out).write_text(json.dumps(runs, indent=1))
     print(tables(runs))
+
+
+@app.local_entrypoint()
+def newline_check():
+    """Is the empty completion's probability the model's own? For every example prompt (text format), compare an
+    independent computation (Sampler.next_token_check: plain next-token probabilities, no ending rules) with what
+    the cached pools recorded for completions that ended at the first step (nTokens 0: logpA or logpB)."""
+    import glob
+    import json
+    import math
+    root = pathlib.Path(__file__).parent.parent
+    presets = json.load(open(root / "data/ensemble/presets.json"))
+    prompts = sorted({p["text"][k] for p in presets for k in ("A", "B")})
+    got = Sampler().next_token_check.remote(prompts)
+    seen = {}
+    for f in glob.glob(str(root / "data/ensemble/*.qwen3-14b.text.json")):
+        rec = json.load(open(f))
+        for s in rec["samples"]:
+            if s["nTokens"] == 0:
+                seen[rec["prompts"]["A"]], seen[rec["prompts"]["B"]] = s["logpA"], s["logpB"]
+    for p in prompts:
+        g = got[p]
+        rec = f"recorded {math.exp(seen[p]):.4%}" if p in seen else "no empty completion in the pool"
+        print(f"{p!r}: independent {math.exp(g['logP_break_or_special']):.4%} ({rec}); top {g['top']}; breaks {g['top_breaks']}")
 
 
 @app.function(image=gpu_image, volumes={"/cache": cache}, timeout=1800, memory=65536)
