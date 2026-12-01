@@ -33,7 +33,9 @@ Recorded for each completion y (the same token ids under every prompt):
 Each prompt's distribution over completions is the model after three LM → LM transformations: the prompt; the
 ending rules, under which a completion is one sentence or one line (see "where a completion ends" below: pySBD's
 English rules that need only the next token) and any special token ends it; and Max tokens, under which a
-completion that reaches max_new_tokens tokens ends there with probability 1. Each transformed LM has one end
+completion that reaches max_new_tokens tokens ends there with probability 1; and no empty completion: while the text
+so far is empty or only whitespace, ending is not allowed, so each prompt's next-token distribution is renormalised
+over the tokens that continue (log p − log(1 − P(ending)) at those steps). Each transformed LM has one end
 symbol: ending contributes the probability of its whole ending set of next tokens (1 for the Max-tokens rule), so
 every score is the exact probability of the completion under that LM. The prompts are plain text continued by the
 model (no chat template), as in the paper's Fig. 1, unless chat=True. A record's "end" names the rule that ended
@@ -115,12 +117,14 @@ def local_f(la, lb, tau, wA, LA=None, LB=None):
     return torch.logaddexp(lwA + tau * la, lwB + tau * lb) / tau
 
 
-def proposal_logprobs(la, lb, ends, prop, LA=None, LB=None):
+def proposal_logprobs(la, lb, ends, prop, LA=None, LB=None, can_end=None):
     """The proposal's next-step log-probabilities, [rows, V + 1]: column v < V is continuing with token v
     (−inf where token v would end the completion), column V is ending here. la, lb: next-token log-probabilities
     under A and B, [rows, V]; ends: bool [rows, V], the tokens that end each row's completion here; LA, LB: the
     prefixes' log-probabilities (float64 [rows]), needed for weights "prefix". prop: check_proposal's dict.
-    Ending is one choice, scored with the mean of each prompt's total probability of the ending tokens."""
+    Ending is one choice, scored with the mean of each prompt's total probability of the ending tokens. can_end:
+    bool [rows]; where false, the row may not end here (its text is still empty), so the ending column is −inf and
+    the proposal renormalises over continuing."""
     import torch
     ninf = float("-inf")
     pre = prop["weights"] == "prefix"
@@ -131,6 +135,8 @@ def proposal_logprobs(la, lb, ends, prop, LA=None, LB=None):
     EB = torch.logsumexp(lb.masked_fill(~ends, ninf), -1, keepdim=True)
     s_tok = local_f(la, lb, prop["tau"], prop["wA"], LA, LB).masked_fill(ends, ninf)
     s_end = local_f(EA, EB, prop["tau"], prop["wA"], LA, LB)
+    if can_end is not None:
+        s_end = s_end.masked_fill(~can_end.to(s_end.device)[:, None], ninf)
     lr = torch.log_softmax(torch.cat([s_tok, s_end], -1) / prop["Tprime"], -1)
     if torch.isnan(lr).any():
         raise FloatingPointError("the proposal's probabilities came out NaN")
@@ -355,6 +361,7 @@ def ensemble_sample(tok, model, A, B, n, proposal=None, max_new_tokens=32, seed=
             lw = torch.zeros(Bn, dtype=torch.float64)                  # SMC: each particle's log-weight
             lf = torch.zeros(Bn, dtype=torch.float64)                  # SMC: log f(p⃗_A(x), p⃗_B(x)); f(1, 1) = 1
             steps = []                                                 # SMC: the run's history
+            paths = [[] for _ in range(Bn)]                            # each one's (log p⃗_A, log p⃗_B) after each token
             pa = pb = None
             sa, sb = ia.repeat(Bn, 1), ib.repeat(Bn, 1)
             for step in range(max_new_tokens + 1):
@@ -373,8 +380,17 @@ def ensemble_sample(tok, model, A, B, n, proposal=None, max_new_tokens=32, seed=
                 V = la.shape[1]
                 local = torch.log_softmax(la + lb, -1)                  # normalised token-level product (Fig. 1)
                 ends = torch.stack([masks[k] for k in kind])            # [Bn, V]: the tokens that end each one here
+                # No empty completion: while the text so far is only whitespace, ending is not allowed.
+                can_end = torch.tensor([bool(tok.decode(q).strip()) for q in seqs])
+                # The proposal is the local ensemble of the transformed LMs: where ending is not allowed, each
+                # prompt's distribution renormalised over the continuing tokens (this matters for τ' ≠ 0, where
+                # the mean is not invariant to scaling one prompt).
+                ce = can_end.to(dev)[:, None]
+                ninf = float("-inf")
+                la_p = torch.where(ce, la, la - torch.log(-torch.expm1(torch.logsumexp(la.masked_fill(~ends, ninf), -1, keepdim=True))))
+                lb_p = torch.where(ce, lb, lb - torch.log(-torch.expm1(torch.logsumexp(lb.masked_fill(~ends, ninf), -1, keepdim=True))))
                 # The proposal over [continue with token v | end here]; the prefixes' log-probabilities so far.
-                lr = proposal_logprobs(la, lb, ends, prop, acc["A"].to(dev), acc["B"].to(dev))
+                lr = proposal_logprobs(la_p, lb_p, ends, prop, acc["A"].to(dev), acc["B"].to(dev), can_end)
                 pick = torch.multinomial(lr.exp(), 1, generator=gen).squeeze(1)
                 isend = (pick == V).cpu().tolist()
                 nxt = pick.clamp(max=V - 1)                              # a token to feed the finished ones
@@ -385,6 +401,9 @@ def ensemble_sample(tok, model, A, B, n, proposal=None, max_new_tokens=32, seed=
                 endp = {k: torch.logsumexp(l.masked_fill(~ends, float("-inf")), -1).double().cpu()
                         for k, l in {"A": la, "B": lb, "local": local}.items()}
                 endp["r"] = tokp["r"]
+                # Where ending is not allowed, A, B and the local product renormalise over the continuing tokens.
+                for k in ("A", "B", "local"):
+                    tokp[k] = torch.where(can_end, tokp[k], tokp[k] - torch.log(-torch.expm1(endp[k])))
                 nl = nxt.cpu().tolist()
                 was_done = list(done)
                 for b in range(Bn):
@@ -398,6 +417,7 @@ def ensemble_sample(tok, model, A, B, n, proposal=None, max_new_tokens=32, seed=
                     for k in acc:
                         acc[k][b] += tokp[k][b]
                     seqs[b].append(nl[b])
+                    paths[b].append((round(float(acc["A"][b]), 3), round(float(acc["B"][b]), 3)))
                     if not chat and nl[b] < len(has_nl) and has_nl[nl[b]]:
                         done[b], end[b] = True, "token"                  # e.g. ".\n": ends at the line break
                         continue
@@ -412,6 +432,7 @@ def ensemble_sample(tok, model, A, B, n, proposal=None, max_new_tokens=32, seed=
                     lf = torch.where(moved, lf_new, lf)
                     e = ess_of(lw)
                     lw_before, done_before = lw.tolist(), list(done)         # the particle view: this step's state
+                    la_before, lb_before = acc["A"].tolist(), acc["B"].tolist()
                     rs = e < smc["threshold"] * Bn and not all(done)
                     anc = None
                     if rs:
@@ -422,12 +443,15 @@ def ensemble_sample(tok, model, A, B, n, proposal=None, max_new_tokens=32, seed=
                         acc = {k: v[idx] for k, v in acc.items()}
                         done, kind, end = [done[i] for i in anc], [kind[i] for i in anc], [end[i] for i in anc]
                         seqs = [list(seqs[i]) for i in anc]
+                        paths = [list(paths[i]) for i in anc]
                         dix = idx.to(dev)
                         pa, pb = reorder_cache(pa, dix), reorder_cache(pb, dix)
                         nxt = nxt[dix]
                     steps.append({"step": step, "ess": round(e, 3), "resampled": rs, "ancestors": anc,
                                   "active": sum(not d for d in done), "lw": [round(x, 3) for x in lw_before],
-                                  "done": "".join("1" if d else "0" for d in done_before)})
+                                  "done": "".join("1" if d else "0" for d in done_before),
+                                  # every particle's prefix log-probabilities after this step (the shells view)
+                                  "la": [round(x, 3) for x in la_before], "lb": [round(x, 3) for x in lb_before]})
                 if all(done):
                     break
                 sa = sb = nxt[:, None]
@@ -442,7 +466,7 @@ def ensemble_sample(tok, model, A, B, n, proposal=None, max_new_tokens=32, seed=
                     "ids": seqs[b], "endKind": end[b] if end[b] in KINDS else None,
                     "text": _cut_line(text) if end[b] == "token" else text,
                     "logpA": acc["A"][b], "logpB": acc["B"][b], "logr": acc["r"][b], "loglocal": acc["local"][b],
-                    "nTokens": len(seqs[b]),
+                    "nTokens": len(seqs[b]), "path": paths[b],
                     **({"logw": lwl[b], "tokens": [tok.decode([t]) for t in seqs[b]]} if smc is not None else {}),
                     "end": {"any": "sentence", "upper": "sentence", "nodigit": "sentence", "line": "line",
                             "token": "line", "eos": "eos", "max": "max"}[end[b]],
@@ -457,7 +481,8 @@ def score_ids(tok, model, prompt, seqs, end_kinds=None, batch_size=50, chat=Fals
     dev = next(model.parameters()).device
     h = prompt_ids(tok, prompt, chat, chat_kw)
     pad = tok.pad_token_id if tok.pad_token_id is not None else 0
-    masks = ending_masks(tok, model, _eos_ids(tok, model), dev) if end_kinds and any(end_kinds) else None
+    masks = ending_masks(tok, model, _eos_ids(tok, model), dev)
+    first = masks["eos" if chat else "line"]           # the ending set while the text is only whitespace
     out = []
     with torch.no_grad():
         for s in range(0, len(seqs), batch_size):
@@ -474,6 +499,12 @@ def score_ids(tok, model, prompt, seqs, end_kinds=None, batch_size=50, chat=Fals
                 if y:
                     pos = torch.arange(len(h) - 1, len(h) - 1 + len(y), device=dev)
                     v = lp[b, pos, torch.tensor(y, device=dev)].double().sum().item()
+                    # No empty completion: at each step where the text so far is only whitespace, renormalise.
+                    for t in range(len(y)):
+                        if tok.decode(y[:t]).strip():
+                            break
+                        pe = torch.logsumexp(lp[b, len(h) - 1 + t].masked_fill(~first, float("-inf")), -1).double()
+                        v -= torch.log(-torch.expm1(pe)).item()
                 kd = end_kinds[s + b] if end_kinds else None
                 if kd:
                     last = lp[b, len(h) + len(y) - 1]
