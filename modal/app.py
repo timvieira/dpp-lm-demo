@@ -165,6 +165,7 @@ class Sampler:
         """Independent of ensemble_lib: for each prompt (plain text, no chat template), the model's probability that
         the next token starts with a line break (after optional spaces or tabs) or is a special token, and the top
         tokens, from plain next-token probabilities."""
+        import math
         import torch
         specials = set(self.tok.all_special_ids) | {int(i) for i in self.tok.added_tokens_decoder}
         V = len(self.tok)
@@ -181,8 +182,8 @@ class Sampler:
                 top = torch.topk(lp, 6)
                 tb = torch.topk(lp.masked_fill(~brk, float("-inf")), 4)
                 out[p] = {"logP_break_or_special": torch.logsumexp(lp.masked_fill(~brk, float("-inf")), -1).item(),
-                          "top": [(self.tok.decode([i]), round(v.exp().item(), 4)) for v, i in zip(top.values.tolist(), top.indices.tolist())],
-                          "top_breaks": [(self.tok.convert_ids_to_tokens(i), round(v.exp().item(), 5)) for v, i in zip(tb.values.tolist(), tb.indices.tolist())]}
+                          "top": [(self.tok.decode([i]), round(math.exp(v), 4)) for v, i in zip(top.values.tolist(), top.indices.tolist())],
+                          "top_breaks": [(self.tok.convert_ids_to_tokens(i), round(math.exp(v), 5)) for v, i in zip(tb.values.tolist(), tb.indices.tolist())]}
         return out
 
     @modal.method()

@@ -26,4 +26,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install modal==1.6.3
-      - run: modal run "modal/app.py::${{ inputs.check }}" | tee check.log; echo '```' >> "$GITHUB_STEP_SUMMARY"; cat check.log >> "$GITHUB_STEP_SUMMARY"; echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - run: set -o pipefail; modal run "modal/app.py::${{ inputs.check }}" | tee check.log; echo '```' >> "$GITHUB_STEP_SUMMARY"; cat check.log >> "$GITHUB_STEP_SUMMARY"; echo '```' >> "$GITHUB_STEP_SUMMARY"
