@@ -1,5 +1,7 @@
 # Diverse sampling from language models: demo
 
+**Live demo: https://timvieira.github.io/dpp-lm-demo/**
+
 An interactive companion to *A Model of Diverse Sampling from Language Models*
 ([arXiv:2611.25003](https://arxiv.org/abs/2611.25003)). A static page (GitHub Pages) plus GPU
 backends that draw completions.
